@@ -3207,7 +3207,11 @@ static int r8152_tx_agg_fill(struct r8152 *tp, struct tx_agg *agg)
 	if (ret < 0)
 		usb_autopm_put_interface_async(tp->intf);
 	else {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,7,0)
 		netif_trans_update(tp->netdev);
+#else
+		tp->netdev->trans_start = jiffies;
+#endif
 		tp->tx_submit++;
 	}
 
@@ -3494,7 +3498,11 @@ static int r8152_tx_agg_sg_fill(struct r8152 *tp, struct tx_agg *agg)
 	if (ret < 0)
 		usb_autopm_put_interface_async(tp->intf);
 	else {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,7,0)
 		netif_trans_update(tp->netdev);
+#else
+		tp->netdev->trans_start = jiffies;
+#endif
 		tp->tx_submit++;
 	}
 
@@ -4471,7 +4479,14 @@ static int rtl_enable(struct r8152 *tp)
 
 	ret = rxdy_gated_en(tp, false);
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,16,0)
 	WARN_ON(skb_queue_len_lockless(&tp->tx_queue));
+#else
+	/* pre-4.16 has no lockless qlen accessor; this queue is expected to be
+	 * idle here, so the plain accessor answers the same question.
+	 */
+	WARN_ON(!skb_queue_empty(&tp->tx_queue));
+#endif
 	netdev_reset_queue(tp->netdev);
 
 out:
@@ -31390,8 +31405,13 @@ static void rtl8152_get_drvinfo(struct net_device *netdev,
 {
 	struct r8152 *tp = netdev_priv(netdev);
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,3,0)
+	strlcpy(info->driver, MODULENAME, sizeof(info->driver));
+	strlcpy(info->version, DRIVER_VERSION, sizeof(info->version));
+#else
 	strscpy(info->driver, MODULENAME, sizeof(info->driver));
 	strscpy(info->version, DRIVER_VERSION, sizeof(info->version));
+#endif
 	usb_make_path(tp->udev, info->bus_info, sizeof(info->bus_info));
 }
 
@@ -32609,14 +32629,26 @@ static int rtltool_ioctl(struct r8152 *tp, struct ifreq *ifr)
 	__le32	ocp_data;
 	void	*buffer;
 	int	ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,7,0) && IS_ENABLED(CONFIG_COMPAT)
 	bool    compat = in_compat_syscall();
+#else
+	/* No generic in_compat_syscall() before 4.7, and the QNAP armv7 4.2.8
+	 * kernel has CONFIG_COMPAT unset: a 32-bit kernel cannot receive
+	 * 32-bit-compat syscalls, so the compat branch can never trigger.
+	 */
+	bool    compat = false;
+#endif
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4,7,0) && IS_ENABLED(CONFIG_COMPAT)
 	if (compat) {
 		struct compat_ifreq *ifr32 = (struct compat_ifreq *)ifr;
 		myptr = (struct rtltool_cmd *)compat_ptr(ifr32->ifr_data);
 	} else {
 		myptr = (struct rtltool_cmd *)ifr->ifr_data;
 	}
+#else
+	myptr = (struct rtltool_cmd *)ifr->ifr_data;
+#endif
 
 	if (copy_from_user(&my_cmd, myptr, sizeof(my_cmd)))
 		return -EFAULT;
@@ -32808,7 +32840,11 @@ static int rtltool_ioctl(struct r8152 *tp, struct ifreq *ifr)
 		uinfo->idVendor = __le16_to_cpu(udev->descriptor.idVendor);
 		uinfo->idProduct = __le16_to_cpu(udev->descriptor.idProduct);
 		uinfo->bcdDevice = __le16_to_cpu(udev->descriptor.bcdDevice);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4,3,0)
+		strlcpy(uinfo->devpath, udev->devpath, sizeof(udev->devpath));
+#else
 		strscpy(uinfo->devpath, udev->devpath, sizeof(udev->devpath));
+#endif
 		ret = pla_ocp_read(tp, PLA_IDR, sizeof(uinfo->dev_addr),
 				   uinfo->dev_addr);
 		if (ret < 0)
