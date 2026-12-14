@@ -1,0 +1,196 @@
+name: Upstream release watch (Copilot agent)
+
+# The agent action. Daily it asks upstream for a newer r8152 drop; when there is
+# one it opens an issue assigned to Copilot, and Copilot then runs the
+# realtek-upstream-sync skill: import the drop, re-apply local-fixes/, verify
+# the build, open a pull request.
+#
+# Needs: Copilot coding agent enabled on this repository (Settings -> Copilot ->
+# Coding agent), and the issues:write permission below.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # 03:17 UTC, off the hour
+  workflow_dispatch:
+    inputs:
+      force_ref:
+        description: "Use this upstream ref instead of the newest release (e.g. v2.22.1)"
+        required: false
+        type: string
+      dry_run:
+        description: "Report only, do not open an issue"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-release-watch
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: wget/realtek-r8152-linux
+
+jobs:
+  watch:
+    name: Detect a new Realtek drop and brief Copilot
+    runs-on: ubuntu-latest
+    outputs:
+      newer: ${{ steps.diff.outputs.newer }}
+      target: ${{ steps.diff.outputs.target }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the ref this fork is pinned to
+        id: pinned
+        run: |
+          set -euo pipefail
+          pinned=$(jq -r '.upstream.trackedRef' local-fixes/fixes.json)
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          echo "pinned ref: $pinned" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fetch upstream releases
+        run: |
+          set -euo pipefail
+          GH_TOKEN='${{ github.token }}' gh api "repos/$UPSTREAM_REPO/releases?per_page=30" \
+            --jq '[.[] | select(.draft==false and .prerelease==false)
+                   | {tag: .tag_name, date: .published_at, body: (.body // ""), url: .html_url}]' \
+            > releases.json
+          echo "releases seen: $(jq length releases.json)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare the newest release with the pinned ref
+        id: diff
+        run: |
+          set -euo pipefail
+          pinned='${{ steps.pinned.outputs.pinned }}'
+          newest="v$(jq -r '.[].tag' releases.json | sed 's/^v//' | sort -V | tail -1)"
+          target='${{ inputs.force_ref }}'
+          [ -n "$target" ] || target="$newest"
+          echo "newest upstream release: $newest" >> "$GITHUB_STEP_SUMMARY"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "target release: $target" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$target" = "$pinned" ]; then
+            echo "newer=false" >> "$GITHUB_OUTPUT"
+            echo "already at the newest release" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$(printf '%s\n%s\n' "${target#v}" "${pinned#v}" | sort -V | tail -1)" = "${target#v}" ]; then
+            echo "newer=true" >> "$GITHUB_OUTPUT"
+            echo "UPGRADE AVAILABLE: $pinned -> $target" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "newer=false" >> "$GITHUB_OUTPUT"
+            echo "pinned ref is newer than upstream, nothing to do" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Collect the upstream notes for the jump
+        if: steps.diff.outputs.newer == 'true'
+        run: |
+          set -euo pipefail
+          pinned='${{ steps.pinned.outputs.pinned }}'
+          : > notes.md
+          # oldest first, only the releases strictly newer than the pinned ref
+          for tag in $(jq -r '.[].tag' releases.json | sed 's/^v//' | sort -V); do
+            [ "v$tag" = "$pinned" ] && continue
+            [ "$(printf '%s\n%s\n' "$tag" "${pinned#v}" | sort -V | tail -1)" = "$tag" ] || continue
+            jq -r --arg t "$tag" '.[] | select(.tag == $t or .tag == ("v" + $t))
+                  | "#### " + .tag + "  (" + (.date // "?") + ")\n"
+                    + "- " + .url + "\n"
+                    + (if (.body | length) > 0
+                       then (.body | split("\n") | map(select(length > 0)) | map("  - " + .) | join("\n"))
+                       else "  - (no release notes)" end)' releases.json >> notes.md
+          done
+          [ -s notes.md ] || echo "(no release notes collected)" > notes.md
+          echo "collected $(grep -c '^####' notes.md || true) release entries" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Make sure the upstream-sync label exists
+        if: steps.diff.outputs.newer == 'true' && inputs.dry_run != true
+        run: |
+          GH_TOKEN='${{ github.token }}' gh label create upstream-sync \
+            --repo "$GITHUB_REPOSITORY" --color "5319E7" \
+            --description "Import a newer Realtek r8152 drop and re-apply local fixes" \
+            --force >> /dev/null
+
+      - name: Open the sync issue and hand it to Copilot
+        if: steps.diff.outputs.newer == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ steps.diff.outputs.target }}
+          PINNED: ${{ steps.pinned.outputs.pinned }}
+        run: |
+          set -euo pipefail
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                       --search "in:title Sync r8152 driver" --json title --jq '.[].title' || true)
+          if printf '%s\n' "$existing" | grep -qF "$TARGET"; then
+            echo "an open sync issue for $TARGET already exists - not opening a duplicate"
+            echo "duplicate issue skipped: $TARGET" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          cat > head.md <<EOF
+          ## Sync the r8152 driver to \`$TARGET\`
+
+          \`$UPSTREAM_REPO\` published a drop newer than the one this fork carries (\`$PINNED\`).
+
+          Use the **realtek-upstream-sync** custom agent and its skill at
+          .github/skills/realtek-upstream-sync/SKILL.md. Work on branch
+          \`sync/r8152-$TARGET\` and open a pull request.
+
+          Start with \`bash scripts/check-local-fixes.sh\` to see what the fork
+          currently carries, and read local-fixes/README.md before touching
+          anything.
+
+          ### Definition of done
+          1. upstream.trackedRef in local-fixes/fixes.json is \`$TARGET\`, and DRIVER_VERSION in r8152.c matches it.
+          2. \`bash scripts/check-local-fixes.sh\` reports every registered change present.
+          3. \`bash scripts/build-driver.sh\` produces r8152.ko with no errors or warnings about missing symbols.
+          4. The import itself only touches r8152.c, compatibility.h, Makefile, 50-usb-realtek-net.rules, ReadMe.txt, LICENSE; everything else in the diff is a registered fix or a registry/patch refresh.
+          5. The PR body says, fix by fix, whether it was replayed by patch, re-applied by hand, or is now carried by upstream.
+
+          ### Do not
+          - reformat vendor code, change tabs, or clean up unrelated lines
+          - drop or weaken a registered fix because its patch failed to apply
+          - commit build artefacts (r8152.o, r8152.ko, .mod.c, Module.symvers, modules.order)
+          - add vendored files that are not listed in local-fixes/fixes.json upstream.upstreamFiles
+
+          ### Upstream release notes between $PINNED and $TARGET
+          EOF
+          { cat head.md; cat notes.md; } > body.md
+          base=$(gh repo view "$GITHUB_REPOSITORY" --json defaultBranchRef -q .defaultBranchRef.name)
+
+          # Preferred: assign through the API so the *custom agent* is selected as
+          # well as the session started (agent_assignment is public preview).
+          jq -n --arg title "Sync r8152 driver to $TARGET" \
+                --arg body "$(cat body.md)" \
+                --arg repo "$GITHUB_REPOSITORY" \
+                --arg base "$base" \
+                '{title: $title, body: $body, labels: ["upstream-sync"],
+                  assignees: ["copilot-swe-agent[bot]"],
+                  agent_assignment: {target_repo: $repo, base_branch: $base,
+                                     custom_agent: "realtek-upstream-sync"}}' > payload.json
+          if url=$(gh api "repos/$GITHUB_REPOSITORY/issues" --input payload.json --jq .html_url 2>/dev/null); then
+            echo "issue for Copilot (custom agent selected): $url" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Fallback: plain assignment by login. Works, but the default agent is
+            # used - the issue body still points it at the skill.
+            echo "::notice::agent_assignment not accepted, falling back to a plain copilot assignment"
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" \
+                    --title "Sync r8152 driver to $TARGET" \
+                    --label upstream-sync --assignee copilot --body-file body.md) \
+              || { echo "::warning::could not assign copilot - is the coding agent enabled on this repo? opening unassigned"; \
+                   url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "Sync r8152 driver to $TARGET" \
+                          --label upstream-sync --body-file body.md); }
+            echo "issue for Copilot (default agent): $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Report
+        if: always()
+        run: |
+          {
+            echo "| item | value |"
+            echo "| --- | --- |"
+            echo "| pinned | \`${{ steps.pinned.outputs.pinned }}\` |"
+            echo "| target | \`${{ steps.diff.outputs.target }}\` |"
+            echo "| newer | ${{ steps.diff.outputs.newer }} |"
+            echo "| dry run | ${{ inputs.dry_run }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

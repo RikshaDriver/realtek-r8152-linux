@@ -1,0 +1,92 @@
+name: CI
+
+# The gate that makes an upstream import safe: the registered local fixes must
+# still be in the tree, and r8152.ko must still compile.
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  local-fixes:
+    name: Registered local fixes are present
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check local-fixes/fixes.json against the tree
+        run: bash scripts/check-local-fixes.sh
+
+      - name: Replay dry-run (catches patch drift early)
+        run: bash scripts/apply-local-fixes.sh --dry-run
+
+      - name: Publish fix status in the job summary
+        run: |
+          set -euo pipefail
+          echo '### Local fix status' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/check-local-fixes.sh --json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  rules:
+    name: udev rules sanity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No CRLF, no tabs, ends with the LABEL line
+        run: |
+          set -euo pipefail
+          f=50-usb-realtek-net.rules
+          if grep -qU $'\r' "$f"; then echo "::error::$f contains CRLF line endings"; exit 1; fi
+          if grep -qP '\t' "$f"; then echo "::error::$f contains tab characters"; exit 1; fi
+          tail -n 1 "$f" | grep -q 'LABEL="usb_realtek_net_end"' || { echo "::error::$f must end with the LABEL line"; exit 1; }
+          grep -c 'ATTR{idVendor}' "$f"
+
+      - name: udevadm verify
+        run: |
+          if command -v udevadm >/dev/null 2>&1; then
+            udevadm verify 50-usb-realtek-net.rules && echo "udevadm verify: ok" \
+              || echo "::warning::udevadm verify reported a problem - check before merging"
+          else
+            echo "udevadm not available, skipping"
+          fi
+
+  build:
+    name: Build r8152.ko on ${{ matrix.image }}
+    runs-on: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Two kernel generations: the guards below 4.3/5.0 and the ones for
+        # current kernels must both keep compiling.
+        image: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libelf-dev libssl-dev kmod patch
+          sudo apt-get install -y linux-headers-generic
+
+      - name: Build
+        run: bash scripts/build-driver.sh
+
+      - name: Build with CONFIG_CTAP_SHORT=OFF
+        run: bash scripts/build-driver.sh CONFIG_CTAP_SHORT=OFF
+
+      - name: Show what changed in the module
+        run: |
+          modinfo r8152.ko | sed -n '1,12p'
+          ls -l r8152.ko

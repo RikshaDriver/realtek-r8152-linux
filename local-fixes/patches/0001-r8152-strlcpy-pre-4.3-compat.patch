@@ -1,0 +1,34 @@
+# local-fix: strlcpy-pre-4.3-compat
+# file:    r8152.c
+# why:     strscpy() only exists since Linux 4.3.0. Realtek's drop calls strscpy()
+#          unconditionally, so the module fails to build on RHEL7/ CentOS7 (3.10),
+#          and other pre-4.3 kernels. Wrap both call sites in a version guard and
+#          fall back to strlcpy().
+# anchors: rtl8152_get_drvinfo(), rtltool_ioctl() RTLTOOL_USB_INFO case
+# notes:   Keep the strscpy() branch byte-identical to upstream so future vendor
+#          drops still apply with minimal fuzz. Do not "modernise" the guard.
+#          Measured drift: from v2.22.1 hunk #2 needs patch --fuzz, because
+#          upstream turned the following line into "ret = pla_ocp_read(...)".
+#          After a fuzz apply, confirm the #endif sits right after the strscpy()
+#          call and before pla_ocp_read().
+diff --git a/r8152.c b/r8152.c
+--- a/r8152.c
++++ b/r8152.c
+@@ -26584,4 +26584,9 @@ static void rtl8152_get_drvinfo(struct net_device *netdev,
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4,3,0)
++	strlcpy(info->driver, MODULENAME, sizeof(info->driver));
++	strlcpy(info->version, DRIVER_VERSION, sizeof(info->version));
++#else
+ 	strscpy(info->driver, MODULENAME, sizeof(info->driver));
+ 	strscpy(info->version, DRIVER_VERSION, sizeof(info->version));
++#endif
+ 	usb_make_path(tp->udev, info->bus_info, sizeof(info->bus_info));
+@@ -27902,3 +27907,7 @@ static int rtltool_ioctl(struct r8152 *tp, struct ifreq *ifr)
+ 		uinfo->bcdDevice = __le16_to_cpu(udev->descriptor.bcdDevice);
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4,3,0)
++		strlcpy(uinfo->devpath, udev->devpath, sizeof(udev->devpath));
++#else
+ 		strscpy(uinfo->devpath, udev->devpath, sizeof(udev->devpath));
++#endif
+ 		pla_ocp_read(tp, PLA_IDR, sizeof(uinfo->dev_addr),

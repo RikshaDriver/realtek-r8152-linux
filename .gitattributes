@@ -1,0 +1,7 @@
+# Linux driver source: store LF, check out LF.
+#
+# An import copies LF files out of the vendor drop. With core.autocrlf=true the
+# working tree is CRLF, so every import leaves content-identical vendor files
+# showing as modified. Pinning eol=lf removes that noise, and keeps the patches
+# in local-fixes/patches/ applicable regardless of how a clone was checked out.
+* text=auto eol=lf

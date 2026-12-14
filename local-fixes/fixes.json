@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "_comment": [
+    "Single source of truth for everything this fork carries on top of Realtek's",
+    "r8152 vendor drop. scripts/check-local-fixes.sh proves each entry is still",
+    "present; scripts/apply-local-fixes.sh re-applies the machine-readable ones;",
+    ".github/skills/realtek-upstream-sync tells the Copilot agent how to use both.",
+    "If you fix something by hand and do not list it here, the next import loses it."
+  ],
+  "upstream": {
+    "component": "Realtek RTL8152/RTL8153 based USB Ethernet driver (r8152)",
+    "vendorDownload": "https://www.realtek.com/Download/List?cate_id=585",
+    "mirrorRepo": "wget/realtek-r8152-linux",
+    "releaseApi": "https://api.github.com/repos/wget/realtek-r8152-linux/releases?per_page=20",
+    "latestReleaseCommand": "gh api repos/wget/realtek-r8152-linux/releases/latest --jq .tag_name",
+    "trackedRef": "v2.20.1.20250814",
+    "trackedVersion": "2.20.1",
+    "trackedDate": "2025-08-14",
+    "referenceDropName": "realtek-r8152-linux-2.20.1.20250814",
+    "tagConvention": "vX.Y.Z = Realtek vendor drop, vX.Y.Z.YYYYMMDD = drop plus community fixes",
+    "upstreamFiles": [
+      "r8152.c",
+      "compatibility.h",
+      "Makefile",
+      "50-usb-realtek-net.rules",
+      "ReadMe.txt",
+      "LICENSE"
+    ],
+    "importScript": "scripts/import-upstream.sh",
+    "fixesScript": "scripts/apply-local-fixes.sh",
+    "checkScript": "scripts/check-local-fixes.sh",
+    "buildScript": "scripts/build-driver.sh"
+  },
+  "fixes": [
+    {
+      "id": "strlcpy-pre-4.3-compat",
+      "title": "Fall back to strlcpy() on kernels older than 4.3.0",
+      "kind": "build-compat",
+      "status": "local-only",
+      "file": "r8152.c",
+      "patch": "local-fixes/patches/0001-r8152-strlcpy-pre-4.3-compat.patch",
+      "why": "strscpy() was introduced in Linux 4.3.0. The vendor drop calls it unconditionally, so the module fails to build on pre-4.3 kernels (RHEL/CentOS 7 on 3.10, older LTS trees). Wrap both call sites in a LINUX_VERSION_CODE guard and use strlcpy() below 4.3.0.",
+      "anchors": [
+        "static void rtl8152_get_drvinfo(struct net_device *netdev,",
+        "case RTLTOOL_USB_INFO:"
+      ],
+      "expect": [
+        {
+          "file": "r8152.c",
+          "contains": "#if LINUX_VERSION_CODE < KERNEL_VERSION(4,3,0)",
+          "minCount": 2
+        },
+        {
+          "file": "r8152.c",
+          "contains": "strlcpy(info->driver, MODULENAME, sizeof(info->driver));",
+          "minCount": 1
+        },
+        {
+          "file": "r8152.c",
+          "contains": "strlcpy(uinfo->devpath, udev->devpath, sizeof(udev->devpath));",
+          "minCount": 1
+        }
+      ],
+      "verify": "The strscpy() side of every guard must stay byte-identical to upstream. A modern-kernel build only exercises the #else branch, so also build against a 3.10-based header tree if one is reachable.",
+      "upstreamIssue": null,
+      "notes": "Keep the guard style identical to the rest of the file (tabs, KERNEL_VERSION(x,y,z) with no spaces after commas). Do not convert this into a helper in compatibility.h unless upstream already provides one. Measured drift: hunk 2 needs patch --fuzz from v2.22.1 onwards because upstream changed the line below it to 'ret = pla_ocp_read(...)'; the fuzz placement was verified correct (guard ends immediately after the strscpy() call, before pla_ocp_read)."
+    },
+    {
+      "id": "asus-0b05-1976-udev",
+      "title": "udev rules: ASUS 0b05:1976 needs the REALTEK_MODE1 configuration switch",
+      "kind": "device-support",
+      "status": "local-only (also submitted upstream as wget/realtek-r8152-linux#46)",
+      "file": "50-usb-realtek-net.rules",
+      "patch": "local-fixes/patches/0002-rules-asus-0b05-1976.patch",
+      "why": "Without the rule the adapter comes up in the wrong USB configuration and never enumerates a network interface. Upstream merged the same entry, but every new vendor drop replaces the whole file, so the entry has to be re-applied on each import.",
+      "anchors": [
+        "# LINKSYS",
+        "LABEL=\"usb_realtek_net_end\""
+      ],
+      "expect": [
+        {
+          "file": "50-usb-realtek-net.rules",
+          "contains": "ATTR{idVendor}==\"0b05\", ATTR{idProduct}==\"1976\", ATTR{bConfigurationValue}!=\"$env{REALTEK_MODE1}\", ATTR{bConfigurationValue}=\"$env{REALTEK_MODE1}\"",
+          "minCount": 1
+        }
+      ],
+      "verify": "Add new vendors directly above LABEL=\"usb_realtek_net_end\", one commented vendor block per device, blank line between blocks. Validate with 'udevadm verify 50-usb-realtek-net.rules' when systemd is new enough.",
+      "upstreamIssue": "https://github.com/wget/realtek-r8152-linux/pull/46",
+      "notes": "Upstream merged this entry as #46 (commit 44b51ee, 2025-02-26) and 'Import version 2.22.1' (commit 328eb09) deleted it again, so upstream cannot be relied on to keep it. Patch 0002 was measured to apply cleanly to v2.22.1. If a future drop restores the entry, keep this registry entry: delete the patch file only when the registry check still passes without it, and record the drop ref in upstream.trackedRef."
+    },
+    {
+      "id": "dev-set-mac-address-6-16-compat",
+      "title": "dev_set_mac_address() takes __kernel_sockaddr_storage from Linux 6.16",
+      "kind": "build-compat",
+      "status": "upstream-carried",
+      "file": "r8152.c",
+      "patch": null,
+      "why": "Kernel 6.16 changed the third dev_set_mac_address() argument type. A fresh vendor drop reverts to the old signature, which breaks the build on 6.16+, so the three-way guard has to survive every import.",
+      "anchors": [
+        "if (determine_ethernet_addr(tp, &sa) >= 0) {"
+      ],
+      "expect": [
+        {
+          "file": "r8152.c",
+          "contains": "#elif LINUX_VERSION_CODE < KERNEL_VERSION(6,16,0)",
+          "minCount": 1
+        },
+        {
+          "file": "r8152.c",
+          "contains": "dev_set_mac_address(tp->netdev,",
+          "minCount": 2
+        }
+      ],
+      "verify": "grep -n -A8 'if (determine_ethernet_addr(tp, &s' r8152.c and confirm all three branches (pre-5.0, 5.0..6.15, 6.16+) exist. Match the guard, never the cast: 2.20.1 passes '(struct __kernel_sockaddr_storage *)&sa', 2.22.1 declares __kernel_sockaddr_storage ss and passes '&ss'.",
+      "upstreamIssue": "https://github.com/wget/realtek-r8152-linux/pull/51",
+      "notes": "Regression guard: 'Import version 2.21.4' (commit 67fc21c) already deleted PR #51's include-side half, and 2.22.1 kept only a refactored call-site guard (variable ss, older branches cast to (struct sockaddr *)). Match the KERNEL_VERSION(6,16,0) guard, never the cast - the cast changed shape upstream once already. Verified present in v2.20.1.20250814, v2.22.1 and master 48b2c25."
+    },
+    {
+      "id": "kernel-6-4-10-6-9-compat-guards",
+      "title": "Kernel 6.4.10 / 6.9 API compatibility guards",
+      "kind": "build-compat",
+      "status": "upstream-carried",
+      "file": "r8152.c",
+      "patch": null,
+      "why": "These guards are the reason this fork builds on current kernels. A vendor drop that silently drops them is a build regression, not a merge conflict.",
+      "anchors": [
+        "#include \"compatibility.h\""
+      ],
+      "expect": [
+        {
+          "file": "r8152.c",
+          "contains": "KERNEL_VERSION(6,4,10)",
+          "minCount": 2
+        },
+        {
+          "file": "r8152.c",
+          "contains": "KERNEL_VERSION(6,9,0)",
+          "minCount": 2
+        },
+        {
+          "file": "compatibility.h",
+          "contains": "LINUX_VERSION_CODE",
+          "minCount": 1
+        }
+      ],
+      "verify": "Build with scripts/build-driver.sh against the newest kernel headers available; also grep for the guards if the build fails.",
+      "upstreamIssue": null,
+      "notes": "minCount only. If upstream adds more guards the count going up is fine; a drop means a real regression."
+    }
+  ]
+}

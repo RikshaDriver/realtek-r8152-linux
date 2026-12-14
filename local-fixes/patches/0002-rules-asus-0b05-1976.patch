@@ -1,0 +1,21 @@
+# local-fix: asus-0b05-1976-udev
+# file:    50-usb-realtek-net.rules
+# why:     ASUS USB-C ethernet adapters (0b05:1976) ship in a USB configuration
+#          that needs the REALTEK_MODE1 configuration switch, otherwise the NIC
+#          does not enumerate as rndis/ethernet on plug-in.
+# anchors: last vendor block (# LINKSYS 13b1:0041), just before
+#          LABEL="usb_realtek_net_end"
+# notes:   Upstream merged this as wget/realtek-r8152-linux#46 (commit 44b51ee)
+#          and "Import version 2.22.1" (commit 328eb09) deleted it again, so it
+#          has to be re-applied on every import. Verified to apply cleanly to
+#          v2.20.1.20250814 and v2.22.1. Append new vendors above the LABEL line,
+#          one blank line between blocks, no trailing whitespace.
+diff --git a/50-usb-realtek-net.rules b/50-usb-realtek-net.rules
+--- a/50-usb-realtek-net.rules
++++ b/50-usb-realtek-net.rules
+@@ -45,2 +45,5 @@ ATTR{idVendor}=="13b1", ATTR{idProduct}=="0041", ATTR{bConfigurationValue}!="$en
+ 
++# ASUS
++ATTR{idVendor}=="0b05", ATTR{idProduct}=="1976", ATTR{bConfigurationValue}!="$env{REALTEK_MODE1}", ATTR{bConfigurationValue}="$env{REALTEK_MODE1}"
++
+ LABEL="usb_realtek_net_end"

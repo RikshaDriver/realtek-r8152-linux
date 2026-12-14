@@ -1,0 +1,18 @@
+# Kernel module build artefacts - never commit these
+*.o
+*.ko
+*.mod
+*.mod.c
+*.o.d
+.*.cmd
+.tmp_versions/
+modules.order
+Module.symvers
+Kernelfile
+.cache.mk
+
+# Local scratch
+*.orig
+*.rej
+.diff/
+sync-work/
